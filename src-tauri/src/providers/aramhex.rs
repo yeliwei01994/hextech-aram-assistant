@@ -452,35 +452,24 @@ struct DownloadRoute {
 }
 
 fn download_routes(reference: &str, path: &str) -> Vec<DownloadRoute> {
-    // The author's official data mirror serves the same manifest and files.
-    // Mutable mirror paths are accepted only against manifest sizes/hashes.
-    let mut routes = vec![
-        DownloadRoute {
-            url: format!("https://aramhex.com/u/data/{path}"),
-            direct: true,
-        },
-        DownloadRoute {
-            url: format!("https://aramhex.com/u/data/{path}"),
-            direct: false,
-        },
-    ];
+    // aramhex.com rejects bulk downloads and directs tools to the public
+    // czgreat/aramhex-data repository. Every downloaded file is verified
+    // against manifest byte sizes and SHA-256 hashes.
     let urls = [
-        format!("{BASE}/{reference}/{path}"),
+        format!("https://cdn.jsdelivr.net/gh/czgreat/aramhex-data@{reference}/{path}"),
         format!("https://fastly.jsdelivr.net/gh/czgreat/aramhex-data@{reference}/{path}"),
+        format!("{BASE}/{reference}/{path}"),
         format!("https://gcore.jsdelivr.net/gh/czgreat/aramhex-data@{reference}/{path}"),
     ];
-    routes.extend(
-        [false, true]
-            .into_iter()
-            .flat_map(|direct| {
-                urls.iter().map(move |url| DownloadRoute {
-                    url: url.clone(),
-                    direct,
-                })
+    [false, true]
+        .into_iter()
+        .flat_map(|direct| {
+            urls.iter().map(move |url| DownloadRoute {
+                url: url.clone(),
+                direct,
             })
-            .collect::<Vec<_>>(),
-    );
-    routes
+        })
+        .collect()
 }
 
 struct DownloadClients {
@@ -493,8 +482,9 @@ impl DownloadClients {
         let builder = || {
             Client::builder()
                 .user_agent("ARAM-Companion/0.1 (+AramHex public data)")
-                .connect_timeout(Duration::from_secs(4))
-                .timeout(Duration::from_secs(25))
+                .connect_timeout(Duration::from_secs(6))
+                .read_timeout(Duration::from_secs(15))
+                .timeout(Duration::from_secs(60))
         };
         Ok(Self {
             system: builder().build().map_err(|e| format!("{e:?}"))?,

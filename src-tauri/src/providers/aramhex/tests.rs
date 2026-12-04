@@ -85,18 +85,21 @@ fn live_manifest_connection() {
 }
 
 #[test]
-fn official_data_mirror_is_the_first_direct_route() {
+fn public_repository_cdn_routes_exclude_blocked_website_mirror() {
     let routes = download_routes("main", "latest.json");
-    assert_eq!(routes[0].url, "https://aramhex.com/u/data/latest.json");
-    assert!(routes[0].direct);
-    let files = download_routes("data-v12", "patches/16.21/normal/heroes.json");
+    assert!(routes.iter().all(|r| !r.url.contains("aramhex.com")));
     assert_eq!(
-        files[0].url,
-        "https://aramhex.com/u/data/patches/16.21/normal/heroes.json"
+        routes[0].url,
+        "https://cdn.jsdelivr.net/gh/czgreat/aramhex-data@main/latest.json"
     );
+    assert!(!routes[0].direct);
+    let files = download_routes("data-v12", "patches/16.21/normal/heroes.json");
     assert!(files
         .iter()
         .any(|r| r.url.contains("data-v12/patches/16.21/normal/heroes.json")));
+    assert!(files
+        .iter()
+        .any(|r| r.direct && r.url.contains("fastly.jsdelivr.net")));
 }
 
 #[test]

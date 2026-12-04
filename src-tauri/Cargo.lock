@@ -98,6 +98,7 @@ dependencies = [
  "tauri-plugin-global-shortcut",
  "tauri-plugin-notification",
  "tokio",
+ "url",
 ]
 
 [[package]]

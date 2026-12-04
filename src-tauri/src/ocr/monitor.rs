@@ -53,20 +53,25 @@ pub fn start_automatic_detection(app: AppHandle) {
         thread::Builder::new()
             .name("aram-augment-selection".to_string())
             .spawn(move || {
-                let mut was_down = super::selection::input::left_down();
+                let mut was_down = None;
                 loop {
+                    if !app.state::<AppState>().game_detection_enabled.load(Ordering::Relaxed) {
+                        was_down = None;
+                        thread::sleep(Duration::from_millis(200));
+                        continue;
+                    }
                     let down = super::selection::input::left_down();
                     if super::selection::input::escape_down() {
                         if let Ok(mut selection) = app.state::<AppState>().selection.lock() {
                             selection.observe_escape();
                         }
                     }
-                    if down && !was_down {
+                    if down && was_down == Some(false) {
                         if let Ok(mut selection) = app.state::<AppState>().selection.lock() {
                             selection.sample_click();
                         }
                     }
-                    was_down = down;
+                    was_down = Some(down);
                     thread::sleep(Duration::from_millis(12));
                 }
             })
@@ -79,9 +84,7 @@ pub fn start_automatic_detection(app: AppHandle) {
 }
 
 fn monitor_loop(app: AppHandle) {
-    let mut system = match System::new_with_specifics(
-        RefreshKind::nothing().with_processes(ProcessRefreshKind::nothing()),
-    ) {
+    let mut system = match System::new_with_specifics(RefreshKind::nothing()) {
         Ok(system) => system,
         Err(error) => {
             eprintln!("初始化游戏进程监测失败：{error}");
@@ -106,23 +109,26 @@ fn monitor_loop(app: AppHandle) {
     let mut last_probe_state: Option<(bool, bool, usize, String)> = None;
 
     loop {
-        system.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            true,
-            ProcessRefreshKind::nothing(),
-        );
-        let game_running = system.processes().values().any(|process| {
-            process
-                .name()
-                .to_string_lossy()
-                .eq_ignore_ascii_case("League of Legends.exe")
-        });
+        let state = app.state::<AppState>();
+        let enabled = state.game_detection_enabled.load(Ordering::Relaxed);
+        let game_running = enabled && {
+            system.refresh_processes_specifics(
+                ProcessesToUpdate::All,
+                true,
+                ProcessRefreshKind::nothing(),
+            );
+            system.processes().values().any(|process| {
+                process
+                    .name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("League of Legends.exe")
+            })
+        };
 
         if !game_running {
-            app.state::<AppState>().ocr_dismissed.store(false, Ordering::Relaxed);
+            state.ocr_dismissed.store(false, Ordering::Relaxed);
             update_shop_overlay(&app, None, false, &mut shop_hits, &mut shop_misses, &mut shop_open);
-            if game_was_running {
-                let state = app.state::<AppState>();
+            if game_was_running || !enabled {
                 if let Ok(mut selection) = state.selection.lock() {
                     *selection = Default::default();
                 }
@@ -130,9 +136,12 @@ fn monitor_loop(app: AppHandle) {
                     ocr.shutdown();
                 };
             }
-            if augment_visible {
+            if augment_visible || (!enabled && app.get_webview_window("ocr-overlay")
+                .is_some_and(|window| window.is_visible().unwrap_or(true))) {
                 hide_overlay(&app);
             }
+            shop_hits = 0;
+            shop_misses = 0;
             game_was_running = false;
             augment_visible = false;
             positive_probes = 0;
@@ -151,8 +160,11 @@ fn monitor_loop(app: AppHandle) {
         }
         if !game_was_running {
             eprintln!("海克斯检测：已发现游戏进程，正在预热 OCR");
-            let state = app.state::<AppState>();
             if let Ok(mut ocr) = state.ocr.lock() {
+                if !state.game_detection_enabled.load(Ordering::Relaxed) {
+                    ocr.shutdown();
+                    continue;
+                }
                 match ocr.warmup() {
                     Ok(()) => eprintln!("海克斯检测：OCR 已准备"),
                     Err(error) => eprintln!("海克斯 OCR 初始化失败：{error}"),
@@ -160,6 +172,9 @@ fn monitor_loop(app: AppHandle) {
             };
         }
         game_was_running = true;
+        if !state.game_detection_enabled.load(Ordering::Relaxed) {
+            continue;
+        }
 
         let now = Instant::now();
         if !shop_open && retry_probe_after.is_some_and(|deadline| now < deadline) {
@@ -167,12 +182,19 @@ fn monitor_loop(app: AppHandle) {
             continue;
         }
 
-        let state = app.state::<AppState>();
-        let probe_result = state
-            .ocr
-            .lock()
-            .map_err(|_| "OCR 识别器暂不可用".to_string())
-            .and_then(|mut ocr| ocr.probe_current_screen());
+        let probe_result = match state.ocr.lock() {
+            Ok(mut ocr) => {
+                if !state.game_detection_enabled.load(Ordering::Relaxed) {
+                    ocr.shutdown();
+                    continue;
+                }
+                ocr.probe_current_screen()
+            }
+            Err(_) => Err("OCR 识别器暂不可用".to_string()),
+        };
+        if !state.game_detection_enabled.load(Ordering::Relaxed) {
+            continue;
+        }
         let shop_bounds = probe_result.as_ref().ok()
             .filter(|probe| {
                 probe.game_foreground && probe.shop_visible && !probe.augment_choice && !augment_visible
@@ -269,8 +291,9 @@ fn monitor_loop(app: AppHandle) {
                     eprintln!("海克斯检测：{} 卡，请求识别", probe.card_metrics.len());
                     let result = crate::commands::ocr::recognize_impl(&app, champion_id.clone(), true)
                         .and_then(|payload| match payload {
-                            Some(payload) if !state.ocr_dismissed.load(Ordering::Relaxed) =>
-                                crate::commands::ocr::show_ocr_overlay(payload, app.clone()).map(|()| true),
+                            Some(payload) if state.game_detection_enabled.load(Ordering::Relaxed)
+                                && !state.ocr_dismissed.load(Ordering::Relaxed) =>
+                                crate::commands::ocr::render_ocr_overlay(payload, &app).map(|()| true),
                             _ => Ok(false),
                         });
                     if matches!(&result, Ok(true)) {
@@ -353,6 +376,58 @@ fn monitor_loop(app: AppHandle) {
     }
 }
 
+fn update_shop_overlay(
+    app: &AppHandle,
+    bounds: Option<&crate::domain::OcrScreenBounds>,
+    game_foreground: bool,
+    hits: &mut u8,
+    misses: &mut u8,
+    open: &mut bool,
+) {
+    let Some(window) = app.get_webview_window("shop-overlay") else { return };
+    let enabled = app.state::<AppState>().game_detection_enabled.load(Ordering::Relaxed);
+    let bounds = bounds.filter(|_| enabled);
+    let game_foreground = game_foreground && enabled;
+    if let Some(bounds) = bounds {
+        *misses = 0;
+        *hits = hits.saturating_add(1);
+        if !*open && *hits < 2 { return; }
+        if let Err(error) = crate::commands::ocr::position_overlay(&window, None, Some(bounds)) {
+            eprintln!("定位装备浮层失败：{error}");
+            return;
+        }
+        if !*open {
+            if !app.state::<AppState>().game_detection_enabled.load(Ordering::Relaxed) {
+                return;
+            }
+            let shown = window.set_ignore_cursor_events(true).map_err(|e| e.to_string())
+                .and_then(|()| window.show().map_err(|e| e.to_string()));
+            if let Err(error) = shown {
+                eprintln!("显示装备浮层失败：{error}");
+                return;
+            }
+            if !app.state::<AppState>().game_detection_enabled.load(Ordering::Relaxed) {
+                let _ = window.hide();
+                return;
+            }
+            eprintln!("装备浮层：已显示");
+            *open = true;
+            let _ = app.emit_to("shop-overlay", "shop:visibility", true);
+        }
+    } else {
+        *hits = 0;
+        *misses = misses.saturating_add(1);
+        if game_foreground && *misses < 2 { return; }
+        if *open {
+            let _ = app.emit_to("shop-overlay", "shop:visibility", false);
+            if window.hide().is_ok() {
+                *open = false;
+                eprintln!("装备浮层：已隐藏");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod request_tests {
     use super::should_request_ocr;
@@ -376,44 +451,5 @@ mod request_tests {
         assert!(super::champion_requires_refresh(Some(Some("Ahri")), Some("Lux")));
         assert!(!super::champion_requires_refresh(Some(Some("Ahri")), Some("Ahri")));
         assert!(!super::champion_requires_refresh(None, Some("Ahri")));
-    }
-}
-
-fn update_shop_overlay(
-    app: &AppHandle,
-    bounds: Option<&crate::domain::OcrScreenBounds>,
-    game_foreground: bool,
-    hits: &mut u8,
-    misses: &mut u8,
-    open: &mut bool,
-) {
-    let Some(window) = app.get_webview_window("shop-overlay") else { return };
-    if let Some(bounds) = bounds {
-        *misses = 0;
-        *hits = hits.saturating_add(1);
-        if *hits < 2 { return; }
-        if !*open {
-            let shown = crate::commands::ocr::position_overlay(&window, None, Some(bounds))
-                .and_then(|()| window.set_ignore_cursor_events(true).map_err(|e| e.to_string()))
-                .and_then(|()| window.show().map_err(|e| e.to_string()));
-            if let Err(error) = shown {
-                eprintln!("显示装备浮层失败：{error}");
-                return;
-            }
-            eprintln!("装备浮层：已显示");
-            *open = true;
-            let _ = app.emit_to("shop-overlay", "shop:visibility", true);
-        }
-    } else {
-        *hits = 0;
-        *misses = misses.saturating_add(1);
-        if game_foreground && *misses < 2 { return; }
-        if *open {
-            let _ = app.emit_to("shop-overlay", "shop:visibility", false);
-            if window.hide().is_ok() {
-                *open = false;
-                eprintln!("装备浮层：已隐藏");
-            }
-        }
     }
 }

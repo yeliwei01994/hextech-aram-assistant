@@ -7,6 +7,7 @@ $stageRoot = Join-Path $outputDir ('.windows-package-' + [guid]::NewGuid().ToStr
 $payloadDir = Join-Path $stageRoot 'payload'
 $payloadZip = Join-Path $stageRoot 'payload.zip'
 $installerPath = Join-Path $outputDir "HextechAramAssistant-$packageVersion-setup.exe"
+$stageInstaller = Join-Path $stageRoot 'installer.exe'
 $sedPath = Join-Path $stageRoot 'installer.sed'
 $appExe = Join-Path $repoRoot 'src-tauri\target\release\aram-companion.exe'
 $ocrRoot = Join-Path $repoRoot 'workers\ocr\dist\aram-ocr'
@@ -60,6 +61,8 @@ try {
         [Text.UTF8Encoding]::new($true)
     )
 
+    # Keep the .sed file strictly relative pure-ASCII so IExpress never depends on
+    # ANSI code pages, spaces, or non-ASCII characters in the repo or TEMP path.
     $sedContents = @"
 [Version]
 Class=IEXPRESS
@@ -76,7 +79,7 @@ RebootMode=N
 InstallPrompt=
 DisplayLicense=
 FinishMessage=
-TargetName=$installerPath
+TargetName=installer.exe
 FriendlyName=Hextech ARAM Assistant
 AppLaunched=powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File install.ps1
 PostInstallCmd=<None>
@@ -87,7 +90,7 @@ SourceFiles=SourceFiles
 FILE0="install.ps1"
 FILE1="payload.zip"
 [SourceFiles]
-SourceFiles0=$stageRoot
+SourceFiles0=.
 [SourceFiles0]
 %FILE0%=
 %FILE1%=
@@ -95,18 +98,17 @@ SourceFiles0=$stageRoot
     [IO.File]::WriteAllText($sedPath, $sedContents, [Text.Encoding]::ASCII)
 
     Write-Host '正在压缩 Windows 安装包，这一步可能需要一两分钟……'
-    if (Test-Path -LiteralPath $installerPath) {
-        Remove-Item -LiteralPath $installerPath -Force
-    }
-    $iexpressArguments = @('/N', '/Q', $sedPath)
+    $iexpressArguments = @('/N', '/Q', 'installer.sed')
     $iexpressProcess = Start-Process -FilePath $iexpress `
+        -WorkingDirectory $stageRoot `
         -ArgumentList $iexpressArguments -Wait -PassThru
     if ($iexpressProcess.ExitCode -ne 0) {
         throw "IExpress 打包失败，退出代码：$($iexpressProcess.ExitCode)"
     }
-    if (-not (Test-Path -LiteralPath $installerPath)) {
+    if (-not (Test-Path -LiteralPath $stageInstaller)) {
         throw 'IExpress 没有生成安装包。'
     }
+    Move-Item -LiteralPath $stageInstaller -Destination $installerPath -Force
 
     $sizeMB = [Math]::Round((Get-Item -LiteralPath $installerPath).Length / 1MB, 1)
     Write-Host "Windows 安装包已生成：$installerPath ($sizeMB MB)"

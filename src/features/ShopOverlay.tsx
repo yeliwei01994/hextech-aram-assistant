@@ -25,12 +25,39 @@ interface ShopContext {
 }
 
 const counters = [
-  { heroes: ["soraka", "sona", "nami", "yuumi", "aatrox", "drmundo", "vladimir", "warwick", "众星之子", "索拉卡"],
-    items: ["3011", "3033", "3075", "3165", "6609"], reason: "可考虑重伤" },
-  { heroes: ["karma", "lulu", "janna", "milio", "ivern", "seraphine", "卡尔玛", "璐璐"],
-    items: ["6695"], reason: "可考虑破盾" },
-  { heroes: ["ornn", "sion", "chogath", "tahmkench", "drmundo", "奥恩", "赛恩"],
-    items: ["3036", "3135", "3137"], reason: "可考虑穿透" },
+  {
+    heroes: [
+      "soraka", "sona", "nami", "yuumi", "aatrox", "drmundo", "vladimir", "warwick",
+      "swain", "zac", "maokai", "briar", "sylas", "illaoi", "volibear",
+      "众星之子", "索拉卡", "琴瑟仙女", "娑娜", "唤潮鲛姬", "娜美", "魔法猫咪", "悠米",
+      "暗裔剑魔", "亚托克斯", "祖安狂人", "蒙多医生", "蒙多", "猩红收割者", "弗拉基米尔",
+      "祖安怒兽", "沃里克", "诺克萨斯统领", "斯维因", "生化魔人", "扎克", "扭曲树精", "茂凯",
+      "狂厄蔷薇", "贝蕾亚", "解脱者", "塞拉斯", "海兽祭司", "俄洛伊", "不灭狂雷", "沃利贝尔",
+    ],
+    items: ["3011", "3033", "3075", "3165", "6609"],
+    reason: "可考虑重伤",
+  },
+  {
+    heroes: [
+      "karma", "lulu", "janna", "milio", "ivern", "seraphine", "sett", "shen", "tahmkench",
+      "天启者", "卡尔玛", "仙灵女巫", "璐璐", "风暴之怒", "迦娜", "明烛", "米利欧",
+      "翠神", "艾翁", "星籁歌姬", "萨勒芬妮", "腕豪", "瑟提", "暮光之眼", "慎", "河流之王", "塔姆",
+    ],
+    items: ["6695"],
+    reason: "可考虑破盾",
+  },
+  {
+    heroes: [
+      "ornn", "sion", "chogath", "tahmkench", "drmundo", "braum", "alistar",
+      "sejuani", "leona", "nautilus", "malphite", "ksante", "rammus", "skarner",
+      "山隐之焰", "奥恩", "亡灵战神", "赛恩", "虚空恐惧", "科加斯", "河流之王", "塔姆",
+      "祖安狂人", "蒙多医生", "蒙多", "弗雷尔卓德之心", "布隆", "牛头酋长", "阿利斯塔",
+      "北地之怒", "瑟庄妮", "曙光女神", "蕾欧娜", "深海泰坦", "诺提勒斯",
+      "熔岩巨兽", "墨菲特", "纳祖芒荣耀", "奎桑提", "披甲龙龟", "拉莫斯", "上古领主", "斯卡纳",
+    ],
+    items: ["3036", "3135", "3137"],
+    reason: "可考虑穿透",
+  },
 ];
 
 type Equipment = EquipmentStats["items"][number];
@@ -87,8 +114,9 @@ export default function ShopOverlay() {
         let champion = live?.champion;
         if (!champion && !loadedChampion) {
           const game = await getGameState();
-          if (!game.enabled) return;
-          if (game.phase === "in_game") champion = game.player_champion_id ?? undefined;
+          if (game.enabled && game.phase === "in_game") {
+            champion = game.player_champion_id ?? undefined;
+          }
         }
         if (disposed) return;
         if (champion && champion !== loadedChampion) {
@@ -166,6 +194,9 @@ export default function ShopOverlay() {
       .sort((a, b) => b.price - a.price)[0];
     return component ? [{ item, component }] : [];
   })[0] : undefined;
+  const openingDirectItem = opening && !starter && !openingRoute && context.gold != null
+    ? (next && next.price != null && next.price <= context.gold ? next : common.find((item) => item.price != null && item.price <= context.gold!))
+    : undefined;
   return <aside className="shop-advice" aria-label="装备建议">
     <header className="shop-advice-heading"><ShoppingBag size={19} aria-hidden="true" />
       <strong>装备建议</strong><small>{stats.champion}</small>
@@ -179,7 +210,9 @@ export default function ShopOverlay() {
       <strong>{openingRoute.component.name} · {openingRoute.component.price} 金</strong>
       <span>可合成 {openingRoute.item.name} · 标价以商店为准</span>
     </li></ul></>}
-    {opening && !starter && !openingRoute && <small>暂无符合当前金币的散件建议</small>}
+    {openingDirectItem && <><small>{openingDirectItem.id === core?.id ? `OP.GG ${route?.patch} 路线参考` : "常见成装参考"}</small>
+      <ul><EquipmentRow item={openingDirectItem} context={context} /></ul></>}
+    {opening && !starter && !openingRoute && !openingDirectItem && <small>暂无符合当前金币的散件建议</small>}
     {!opening && !inventoryPending && next && <><small>{core ? `OP.GG ${route?.patch} 路线参考` : "常见成装参考"}</small>
       <ul><EquipmentRow item={next} context={context} /></ul></>}
     {!opening && !inventoryPending && targeted && targeted.item.id !== next?.id && <><small>{targeted.reason}</small>

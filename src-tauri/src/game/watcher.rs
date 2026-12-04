@@ -6,12 +6,35 @@ use crate::{
 use reqwest::{Client, StatusCode};
 use rusqlite::OptionalExtension;
 use serde_json::Value;
-use std::{path::Path, time::Duration};
+use std::{path::Path, sync::{atomic::Ordering, Arc, Mutex}, time::Duration};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System, UpdateKind};
 use tauri::{AppHandle, Emitter, Manager, State};
 
-const DETECTION_SETTING: &str = "game_detection_enabled";
+pub(crate) struct GameWatcher {
+    lcu: Client,
+    live: Client,
+    system: Arc<Mutex<Option<System>>>,
+    summaries: tokio::sync::Mutex<Option<(LcuCredentials, Value)>>,
+}
 
+impl GameWatcher {
+    pub(crate) fn new() -> reqwest::Result<Self> {
+        let local_client = |timeout| Client::builder()
+            .no_proxy()
+            .danger_accept_invalid_certs(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(timeout)
+            .build();
+        Ok(Self {
+            lcu: local_client(Duration::from_secs(3))?,
+            live: local_client(Duration::from_secs(2))?,
+            system: Default::default(),
+            summaries: Default::default(),
+        })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 struct LcuCredentials {
     port: String,
     token: String,
@@ -38,28 +61,18 @@ pub async fn get_game_state(state: State<'_, AppState>) -> Result<GameState, Str
 }
 
 async fn read_game_state(state: &AppState) -> Result<GameState, String> {
-    let enabled = {
-        let db = state
-            .db
-            .lock()
-            .map_err(|_| "本地数据库锁定失败".to_string())?;
-        match db.query_row(
-            "SELECT value FROM app_settings WHERE key = ?1",
-            [DETECTION_SETTING],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        {
-            Ok(Some(value)) => value == "true",
-            Ok(None) => true,
-            Err(error) => return Err(format!("读取客户端检测设置失败：{error}")),
-        }
+    let mut summaries = state.watcher.summaries.lock().await;
+    let observation = if state.game_detection_enabled.load(Ordering::Relaxed) {
+        Some(observe_game(&state.watcher, &mut summaries).await)
+    } else {
+        None
     };
-
-    if !enabled {
-        if let Ok(mut ocr) = state.ocr.lock() {
-            ocr.shutdown_if_idle(Duration::from_secs(300));
-        }
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "本地数据库锁定失败".to_string())?;
+    let Some(observation) = observation.filter(|_| state.game_detection_enabled.load(Ordering::Relaxed)) else {
+        *state.game_phase.lock().map_err(|_| "更新游戏阶段失败")? = GamePhase::Disconnected;
         return Ok(GameState {
             enabled: false,
             connected: false,
@@ -71,13 +84,8 @@ async fn read_game_state(state: &AppState) -> Result<GameState, String> {
             team: Vec::new(),
             bench: Vec::new(),
         });
-    }
-
-    let observation = observe_game().await;
-    let db = state
-        .db
-        .lock()
-        .map_err(|_| "本地数据库锁定失败".to_string())?;
+    };
+    *state.game_phase.lock().map_err(|_| "更新游戏阶段失败")? = observation.phase.clone();
     let champion = match observation.champion_id.as_deref() {
         Some(id) => resolve_champion(&db, id, observation.champion_name_hint.as_deref())?,
         None => None,
@@ -112,14 +120,20 @@ pub fn start_game_state_monitor(app: AppHandle) {
             let state = app.state::<AppState>();
             match read_game_state(&state).await {
                 Ok(current) => {
-                    if previous.as_ref() != Some(&current) {
+                    let changed = previous.as_ref() != Some(&current);
+                    if changed {
                         if let Ok(mut champion) = state.ocr_champion_id.lock() {
                             update_ocr_champion(&mut champion, &current);
                         }
                         previous = Some(current.clone());
                         let _ = app.emit_to("main", "game:state", current.clone());
                     }
-                    let _ = crate::commands::game::show_champion_rank_overlay(current, app.clone());
+                    if changed || crate::domain::should_show_rank_overlay(&current) {
+                        if let Err(error) = crate::commands::game::show_champion_rank_overlay(current, app.clone()) {
+                            previous = None;
+                            eprintln!("同步选人浮层失败：{error}");
+                        }
+                    }
                 }
                 Err(error) => eprintln!("读取游戏客户端状态失败：{error}"),
             }
@@ -138,13 +152,19 @@ fn update_ocr_champion(cached: &mut Option<String>, current: &GameState) {
     }
 }
 
-async fn observe_game() -> Observation {
-    if let Some(credentials) = find_lcu_credentials() {
-        if let Some(observation) = observe_lcu(credentials).await {
+async fn observe_game(watcher: &GameWatcher, summaries: &mut Option<(LcuCredentials, Value)>) -> Observation {
+    let system = Arc::clone(&watcher.system);
+    let credentials = tokio::task::spawn_blocking(move || {
+        let mut system = system.lock().ok()?;
+        if system.is_none() { *system = System::new_with_specifics(RefreshKind::nothing()).ok(); }
+        find_lcu_credentials(system.as_mut()?)
+    }).await.ok().flatten();
+    if let Some(credentials) = credentials {
+        if let Some(observation) = observe_lcu(watcher, &credentials, summaries).await {
             return observation;
         }
     }
-    observe_live_client().await.unwrap_or(Observation {
+    observe_live_client(&watcher.live).await.unwrap_or(Observation {
         connected: false,
         phase: GamePhase::Disconnected,
         source: None,
@@ -155,11 +175,7 @@ async fn observe_game() -> Observation {
     })
 }
 
-fn find_lcu_credentials() -> Option<LcuCredentials> {
-    let mut system = System::new_with_specifics(
-        RefreshKind::nothing().with_processes(ProcessRefreshKind::nothing()),
-    )
-    .ok()?;
+fn find_lcu_credentials(system: &mut System) -> Option<LcuCredentials> {
     system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
     let process_ids = system
         .processes()
@@ -346,14 +362,10 @@ fn read_process_command_line(pid: u32) -> Option<String> {
     Some(String::from_utf16_lossy(utf16))
 }
 
-async fn observe_lcu(credentials: LcuCredentials) -> Option<Observation> {
-    let client = Client::builder()
-        .no_proxy()
-        .danger_accept_invalid_certs(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(3))
-        .build()
-        .ok()?;
+async fn observe_lcu(
+    watcher: &GameWatcher, credentials: &LcuCredentials, summaries: &mut Option<(LcuCredentials, Value)>,
+) -> Option<Observation> {
+    let client = &watcher.lcu;
     let base_url = format!("https://127.0.0.1:{}", credentials.port);
     let phase_response = client
         .get(format!("{base_url}/lol-gameflow/v1/gameflow-phase"))
@@ -376,9 +388,9 @@ async fn observe_lcu(credentials: LcuCredentials) -> Option<Observation> {
         _ => GamePhase::Disconnected,
     };
     let (champion, bench, team) = if matches!(phase, GamePhase::ChampSelect) {
-        lcu_champ_select_champion(&client, &base_url, &credentials.token).await.unwrap_or_default()
+        lcu_champ_select_champion(client, &base_url, credentials, summaries).await.unwrap_or_default()
     } else if matches!(phase, GamePhase::InGame | GamePhase::Loading) {
-        (live_client_champion(&client).await, Vec::new(), Vec::new())
+        (live_client_champion(&watcher.live).await, Vec::new(), Vec::new())
     } else {
         (None, Vec::new(), Vec::new())
     };
@@ -406,11 +418,12 @@ fn team_champion_ids(session: &Value) -> Vec<Option<i64>> {
 async fn lcu_champ_select_champion(
     client: &Client,
     base_url: &str,
-    token: &str,
+    credentials: &LcuCredentials,
+    cached: &mut Option<(LcuCredentials, Value)>,
 ) -> Option<(Option<ObservedChampion>, Vec<ObservedChampion>, Vec<Option<ObservedChampion>>)> {
     let response = client
         .get(format!("{base_url}/lol-champ-select/v1/session"))
-        .basic_auth("riot", Some(token))
+        .basic_auth("riot", Some(&credentials.token))
         .send()
         .await
         .ok()?;
@@ -434,19 +447,25 @@ async fn lcu_champ_select_champion(
                 .and_then(Value::as_i64)
                 .filter(|id| *id > 0)
         });
-    let summaries: Value = client.get(format!("{base_url}/lol-game-data/assets/v1/champion-summary.json"))
-        .basic_auth("riot", Some(token)).send().await.ok()?.json().await.ok()?;
-    let champion = selected.and_then(|id| lcu_champion_alias(&summaries, id));
+    if cached.as_ref().is_none_or(|(key, _)| key != credentials) {
+        let summaries: Value = client.get(format!("{base_url}/lol-game-data/assets/v1/champion-summary.json"))
+            .basic_auth("riot", Some(&credentials.token)).send().await.ok()?
+            .error_for_status().ok()?.json().await.ok()?;
+        if !summaries.is_array() { return None; }
+        *cached = Some((credentials.clone(), summaries));
+    }
+    let (_, summaries) = cached.as_ref()?;
+    let champion = selected.and_then(|id| lcu_champion_alias(summaries, id));
     let mut bench = Vec::new();
     if let Some(rows) = session.get("benchChampions").or_else(|| session.get("benchChampionIds")).and_then(Value::as_array) {
         for row in rows.iter().take(10) {
             let id = row.as_i64().or_else(|| row.get("championId").and_then(Value::as_i64)).unwrap_or(0);
-            let entry = if id > 0 { lcu_champion_alias(&summaries, id) } else { None };
+            let entry = if id > 0 { lcu_champion_alias(summaries, id) } else { None };
             bench.push(entry.unwrap_or(ObservedChampion { id: format!("unknown{id}"), name_hint: None }));
         }
     }
     let team = team_champion_ids(&session).into_iter()
-        .map(|id| id.and_then(|id| lcu_champion_alias(&summaries, id))).collect();
+        .map(|id| id.and_then(|id| lcu_champion_alias(summaries, id))).collect();
     Some((champion, bench, team))
 }
 
@@ -468,15 +487,8 @@ fn lcu_champion_alias(champions: &Value, champion_id: i64) -> Option<ObservedCha
     })
 }
 
-async fn observe_live_client() -> Option<Observation> {
-    let client = Client::builder()
-        .no_proxy()
-        .danger_accept_invalid_certs(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(2))
-        .build()
-        .ok()?;
-    let champion = live_client_champion(&client).await?;
+async fn observe_live_client(client: &Client) -> Option<Observation> {
+    let champion = live_client_champion(client).await?;
     Some(Observation {
         connected: true,
         phase: GamePhase::InGame,
@@ -531,14 +543,9 @@ fn observed_live_champion(player: &Value) -> Option<ObservedChampion> {
     Some(ObservedChampion { id: alias.or(name)?.to_string(), name_hint: name.map(str::to_string) })
 }
 
-pub(crate) async fn live_shop_context() -> Option<Value> {
-    let client = Client::builder()
-        .no_proxy()
-        .danger_accept_invalid_certs(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(2))
-        .build().ok()?;
-    let (active, players) = live_client_data(&client).await?;
+pub(crate) async fn live_shop_context(watcher: &GameWatcher) -> Option<Value> {
+    let client = &watcher.live;
+    let (active, players) = live_client_data(client).await?;
     let player = active_player_row(&active, &players)?;
     let champion = observed_live_champion(player)?;
     let opponents = match player["team"].as_str() {
@@ -718,9 +725,11 @@ mod windows_tests {
     #[test]
     #[ignore = "requires a running LeagueClientUx process"]
     fn finds_credentials_from_running_lcu_client() {
-        let credentials = find_lcu_credentials()
+        let mut system = sysinfo::System::new_with_specifics(sysinfo::RefreshKind::nothing()).unwrap();
+        let watcher = super::GameWatcher::new().unwrap();
+        let credentials = find_lcu_credentials(&mut system)
             .expect("the running League client should expose local API credentials");
-        let observation = tauri::async_runtime::block_on(observe_lcu(credentials))
+        let observation = tauri::async_runtime::block_on(observe_lcu(&watcher, &credentials, &mut None))
             .expect("the running League client should respond to its local API");
         eprintln!(
             "LCU connected: phase={:?}; champion selected/intended={}",

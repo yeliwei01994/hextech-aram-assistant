@@ -11,6 +11,8 @@ use std::{
 };
 use tauri::{AppHandle, Emitter, Manager};
 
+// “赛季之星:五杀摇滚”是五杀乐队通用标记，不作为独立海克斯展示。
+const EXCLUDED_PENTAKILL_MARKER_AUGMENT_ID: &str = "3176";
 const SOURCE: &str = "AramHex · 国服全体样本 · CC BY-NC 4.0";
 const BASE: &str = "https://raw.githubusercontent.com/czgreat/aramhex-data";
 const FILES: [&str; 4] = [
@@ -293,7 +295,7 @@ impl Dataset {
             tx.execute("DELETE FROM aramhex_augments", [])?;
             tx.execute("DELETE FROM champion_rankings", [])?;
             for (aid, a) in &self.augments {
-                if aid == "3176" {
+                if aid == EXCLUDED_PENTAKILL_MARKER_AUGMENT_ID {
                     continue;
                 }
                 let excluded = self
@@ -306,7 +308,7 @@ impl Dataset {
             // Some deliberately excluded augments have no statistics/catalog
             // row. Keep their names recognizable, with no grade or win rate.
             for (aid, excluded) in &self.meta.excluded_augments {
-                if aid == "3176" {
+                if aid == EXCLUDED_PENTAKILL_MARKER_AUGMENT_ID {
                     continue;
                 }
                 if let Excluded::Named { name, reason } = excluded {
@@ -322,7 +324,7 @@ impl Dataset {
                 tx.execute("INSERT INTO aramhex_heroes (champion_id,source_id,name,title,win_rate,games) VALUES (?1,?2,?3,?4,?5,?6)", params![canonical,id,h.name,h.title,h.win_rate,h.games])?;
                 tx.execute("INSERT INTO champion_rankings (champion_id,name,position,total,badge_tier,patch,source,updated_at) VALUES (?1,?2,?3,?4,NULL,?5,?6,?7)", params![canonical,h.title,h.rank,self.heroes.len(),self.manifest.patch,SOURCE,self.manifest.snapshot_at])?;
                 for (aid, s) in &self.hero_augments[id] {
-                    if aid == "3176" || self.meta.excluded_augments.contains_key(aid) {
+                    if aid == EXCLUDED_PENTAKILL_MARKER_AUGMENT_ID || self.meta.excluded_augments.contains_key(aid) {
                         continue;
                     }
                     let rating = rate(s.wins, s.games, h.win_rate, s.low_sample);
@@ -340,8 +342,8 @@ impl Dataset {
     }
 }
 
-pub fn migrate(db: &Connection) -> rusqlite::Result<()> {
-    let tx = db.unchecked_transaction()?;
+pub fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
+    let tx = db.transaction()?;
     tx.execute_batch("CREATE TABLE IF NOT EXISTS aramhex_heroes (champion_id TEXT PRIMARY KEY,source_id TEXT UNIQUE NOT NULL,name TEXT NOT NULL,title TEXT NOT NULL,win_rate REAL NOT NULL,games INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS aramhex_augments (augment_id TEXT PRIMARY KEY,name TEXT NOT NULL,excluded_reason TEXT);
         CREATE TABLE IF NOT EXISTS aramhex_augment_stats (champion_id TEXT NOT NULL,augment_id TEXT NOT NULL,win_rate REAL NOT NULL,games INTEGER NOT NULL,grade TEXT,delta_pp REAL,low_sample INTEGER NOT NULL,reason TEXT NOT NULL,PRIMARY KEY(champion_id,augment_id));")?;

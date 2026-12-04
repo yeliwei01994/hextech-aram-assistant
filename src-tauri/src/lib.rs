@@ -16,9 +16,15 @@ use tauri::{
 };
 
 pub struct AppState {
+    game_detection_enabled: AtomicBool,
+    game_phase: Mutex<domain::GamePhase>,
+    rank_overlay_payload: Mutex<Option<domain::GameState>>,
+    equipment: Mutex<Option<std::sync::Arc<commands::builds::EquipmentSnapshot>>>,
+    watcher: game::watcher::GameWatcher,
     selection: Mutex<ocr::selection::SelectionTracker>,
     ocr_champion_id: Mutex<Option<String>>,
     ocr_dismissed: AtomicBool,
+    ocr_exit: ocr::OcrExitControl,
     pub db: Mutex<Connection>,
     pub ocr: Mutex<ocr::OcrClient>,
 }
@@ -35,6 +41,7 @@ pub fn run() {
                     }
                     let key = shortcut.to_string().to_ascii_lowercase();
                     let event_name = if key.ends_with("f6") {
+                        app.state::<AppState>().ocr_dismissed.store(false, Ordering::Relaxed);
                         "ocr:request"
                     } else if key.ends_with("f7") {
                         "game:refresh"
@@ -54,23 +61,18 @@ pub fn run() {
         .setup(|app| {
             use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
-            for shortcut in ["ctrl+shift+f6", "ctrl+shift+f7", "ctrl+shift+f8"] {
-                if let Err(error) = app.global_shortcut().register(shortcut) {
-                    eprintln!("注册全局快捷键 {shortcut} 失败，应用继续运行：{error}");
-                }
-            }
-
             let app_data_dir = app.path().app_local_data_dir()?;
             fs::create_dir_all(&app_data_dir)?;
             let db_path: PathBuf = app_data_dir.join("aram-companion.sqlite3");
-            let connection = Connection::open(db_path)?;
+            let mut connection = Connection::open(db_path)?;
             connection.execute_batch(include_str!("../data/migrations/0001_initial.sql"))?;
             connection.pragma_update(None, "foreign_keys", "ON")?;
-            providers::aramhex::migrate(&connection)?;
+            providers::aramhex::migrate(&mut connection)?;
             connection.execute(
                 "INSERT OR IGNORE INTO app_settings (key, value) VALUES (?1, 'true')",
                 ["game_detection_enabled"],
             )?;
+            let game_detection_enabled = commands::game::detection_enabled(&connection)?;
             let resource_executable = app
                 .path()
                 .resolve(
@@ -86,17 +88,31 @@ pub fn run() {
                 .join("..")
                 .join("workers")
                 .join("ocr");
+            let ocr_client = ocr::OcrClient::new(
+                resource_executable,
+                resource_layout,
+                development_dir,
+            );
+            let ocr_exit = ocr_client.exit_control();
             app.manage(AppState {
+                game_detection_enabled: AtomicBool::new(game_detection_enabled),
+                game_phase: Mutex::new(domain::GamePhase::Disconnected),
+                rank_overlay_payload: Mutex::default(),
+                equipment: Mutex::default(),
+                watcher: game::watcher::GameWatcher::new()?,
                 selection: Mutex::default(),
                 ocr_champion_id: Mutex::default(),
                 ocr_dismissed: AtomicBool::default(),
+                ocr_exit,
                 db: Mutex::new(connection),
-                ocr: Mutex::new(ocr::OcrClient::new(
-                    resource_executable,
-                    resource_layout,
-                    development_dir,
-                )),
+                ocr: Mutex::new(ocr_client),
             });
+            for shortcut in ["ctrl+shift+f6", "ctrl+shift+f7", "ctrl+shift+f8"] {
+                if let Err(error) = app.global_shortcut().register(shortcut) {
+                    eprintln!("注册全局快捷键 {shortcut} 失败，应用继续运行：{error}");
+                }
+            }
+
             // Register shared state before importing the larger seed snapshot.
             // The webview can begin issuing commands as soon as it loads, so the
             // state must be available before any potentially slow first-run work.
@@ -145,7 +161,15 @@ pub fn run() {
                                 let _ = window.set_focus();
                             }
                         }
-                        "quit" => app.exit(0),
+                        "quit" => {
+                            let state = app.state::<AppState>();
+                            state.game_detection_enabled.store(false, Ordering::Relaxed);
+                            state.ocr_exit.terminate_now();
+                            if let Ok(mut ocr) = state.ocr.try_lock() {
+                                ocr.shutdown_for_exit();
+                            }
+                            app.exit(0);
+                        }
                         _ => {}
                     })
                     .build(app)?;

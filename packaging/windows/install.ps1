@@ -66,8 +66,9 @@ try {
     $uninstallPath = Join-Path $installDir 'uninstall.ps1'
     $uninstallKeyPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\HextechAramAssistant'
 
-    Get-Process -Name 'aram-companion' -ErrorAction SilentlyContinue |
+    Get-Process -Name 'aram-companion', 'aram-ocr' -ErrorAction SilentlyContinue |
         Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 300
 
     New-Item -ItemType Directory -Path $installDir -Force | Out-Null
     Expand-Archive -LiteralPath $payloadZip -DestinationPath $installDir -Force

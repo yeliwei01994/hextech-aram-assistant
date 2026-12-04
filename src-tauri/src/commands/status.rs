@@ -1,5 +1,5 @@
 use crate::{
-    domain::{AppStatus, DataStatus, GamePhase},
+    domain::{AppStatus, DataStatus},
     AppState,
 };
 use rusqlite::OptionalExtension;
@@ -69,9 +69,10 @@ pub fn get_app_status(state: State<'_, AppState>) -> Result<AppStatus, String> {
         },
     };
 
+    let game_phase = state.game_phase.lock().map_err(|_| "读取游戏阶段失败")?.clone();
     Ok(AppStatus {
         version: env!("CARGO_PKG_VERSION").to_string(),
         data_status,
-        game_phase: GamePhase::Disconnected,
+        game_phase,
     })
 }

@@ -13,8 +13,9 @@ $answer = [System.Windows.Forms.MessageBox]::Show(
 )
 if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { exit 0 }
 
-Get-Process -Name 'aram-companion' -ErrorAction SilentlyContinue |
+Get-Process -Name 'aram-companion', 'aram-ocr' -ErrorAction SilentlyContinue |
     Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 300
 Remove-Item -LiteralPath $startMenuDir -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath $desktopShortcut -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\HextechAramAssistant' `

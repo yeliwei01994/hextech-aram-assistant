@@ -19,6 +19,10 @@ MIN_BRIGHT_BORDER_RATIO = 0.22
 MIN_DARK_CENTER_RATIO = 0.45
 
 
+class GameNotForegroundError(RuntimeError):
+    pass
+
+
 def set_per_monitor_dpi_awareness() -> None:
     if os.name != "nt":
         return
@@ -55,7 +59,7 @@ def active_game_client_rect() -> dict[str, int]:
     user32.ClientToScreen.restype = wintypes.BOOL
     hwnd = user32.GetForegroundWindow()
     if not hwnd:
-        raise RuntimeError("没有找到前台窗口，请切回游戏中的海克斯选择界面。")
+        raise GameNotForegroundError("没有找到前台窗口，请切回游戏中的海克斯选择界面。")
 
     process_id = wintypes.DWORD()
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(process_id))
@@ -74,7 +78,7 @@ def active_game_client_rect() -> dict[str, int]:
         kernel32.CloseHandle(handle)
 
     if process_name != "league of legends.exe":
-        raise RuntimeError("请切回《英雄联盟》对局中的海克斯选择界面再识别。")
+        raise GameNotForegroundError("请切回《英雄联盟》对局中的海克斯选择界面再识别。")
 
     rect = wintypes.RECT()
     if not user32.GetClientRect(hwnd, ctypes.byref(rect)):
@@ -85,7 +89,7 @@ def active_game_client_rect() -> dict[str, int]:
     width = rect.right - rect.left
     height = rect.bottom - rect.top
     if width < 640 or height < 480:
-        raise RuntimeError("游戏窗口尺寸过小，无法识别海克斯卡片。")
+        raise GameNotForegroundError("游戏窗口尺寸过小，无法识别海克斯卡片。")
     return {"left": origin.x, "top": origin.y, "width": width, "height": height, "window_handle": int(hwnd)}
 
 
@@ -369,7 +373,7 @@ def recognize_cards(engine: Any, images: list[Image.Image]) -> list[tuple[str, f
     for crops in card_regions:
         count = len(crops)
         texts = [str(text).strip() for text in (result.txts or ())[offset : offset + count]]
-        scores = [float(score) for score in result.scores[offset : offset + count]]
+        scores = [float(score) for score in (result.scores or ())[offset : offset + count]]
         offset += count
         texts = [text for text in texts if text]
         confidence = sum(scores) / len(scores) if scores else 0.0
@@ -537,9 +541,14 @@ def process_request(
                 engine = create_engine()
                 # RapidOCR loads each ONNX model on first use. Load them while the
                 # game is starting so the first augment choice does not pay this cost.
-                engine._load_det_model()
-                engine._load_cls_model()
-                engine._load_rec_model()
+                loaders = ("_load_det_model", "_load_cls_model", "_load_rec_model")
+                if all(hasattr(engine, name) for name in loaders):
+                    for name in loaders:
+                        getattr(engine, name)()
+                else:
+                    import numpy as np
+
+                    engine(np.zeros((16, 16, 3), dtype=np.uint8))
                 engine_holder[0] = engine
             elapsed = (time.perf_counter() - started) * 1000
             print(f"OCR 模型预热完成：{elapsed:.0f} ms", file=sys.stderr, flush=True)
@@ -572,10 +581,13 @@ def process_request(
             if elapsed >= 100:
                 print(f"海克斯画面探测：{elapsed:.0f} ms", file=sys.stderr, flush=True)
             return response
-        except RuntimeError:
+        except GameNotForegroundError:
             if hud_selection is not None:
                 hud_selection.reset()
             return {"game_foreground": False, "augment_choice": False}
+        except Exception as error:
+            print(f"海克斯画面探测失败：{error}", file=sys.stderr, flush=True)
+            raise
 
     if action not in ("recognize_current_screen", "recognize_augment_choice"):
         raise RuntimeError("不支持的 OCR 请求。")

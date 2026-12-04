@@ -19,7 +19,7 @@ const isTauri = () => "__TAURI_INTERNALS__" in window;
 export async function getAppStatus(): Promise<AppStatus> {
   if (isTauri()) return invoke<AppStatus>("get_app_status");
   return {
-    version: "0.1.0",
+    version: "0.1.7",
     data_status: { ready: false, source: null, patch: null, updated_at: null, stale: false, augment_ready: false, augment_source: null, augment_patch: null, augment_updated_at: null, augment_stale: false },
     game_phase: "disconnected",
   };

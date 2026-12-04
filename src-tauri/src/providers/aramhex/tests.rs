@@ -7,14 +7,14 @@ fn upgrading_old_hero_table_backfills_names_without_replacing_cached_statistics(
         ",name TEXT NOT NULL DEFAULT ''",
         ",title TEXT NOT NULL DEFAULT ''",
     ] {
-        let db = Connection::open_in_memory().unwrap();
+        let mut db = Connection::open_in_memory().unwrap();
         db.execute_batch(include_str!("../../../data/migrations/0001_initial.sql"))
             .unwrap();
         db.execute_batch(&format!("CREATE TABLE aramhex_heroes (champion_id TEXT PRIMARY KEY,source_id TEXT UNIQUE NOT NULL,win_rate REAL NOT NULL,games INTEGER NOT NULL{existing_columns});
             INSERT INTO champions (champion_id,name) VALUES ('Pantheon','不屈之枪');
             INSERT INTO aramhex_heroes (champion_id,source_id,win_rate,games) VALUES ('Pantheon','80',0.7,12345);
             INSERT INTO app_settings (key,value) VALUES ('aramhex_manifest','keep-newer-manifest');")).unwrap();
-        migrate(&db).unwrap();
+        migrate(&mut db).unwrap();
         let identity =
             crate::db::resolve_champion_identity(&db, "unknown-alias", Some("潘森")).unwrap();
         assert_eq!(identity, Some(("Pantheon".into(), "不屈之枪".into())));
@@ -26,7 +26,7 @@ fn upgrading_old_hero_table_backfills_names_without_replacing_cached_statistics(
             )
             .unwrap();
         assert_eq!(cached, (0.7, 12345, "潘森".into(), "不屈之枪".into()));
-        migrate(&db).unwrap();
+        migrate(&mut db).unwrap();
         assert_eq!(
             db.query_row(
                 "SELECT value FROM app_settings WHERE key='aramhex_manifest'",
@@ -162,10 +162,10 @@ fn fixture() -> Dataset {
 }
 
 fn database() -> rusqlite::Connection {
-    let db = rusqlite::Connection::open_in_memory().unwrap();
+    let mut db = rusqlite::Connection::open_in_memory().unwrap();
     db.execute_batch(include_str!("../../../data/migrations/0001_initial.sql"))
         .unwrap();
-    migrate(&db).unwrap();
+    migrate(&mut db).unwrap();
     db.execute(
         "INSERT INTO champions (champion_id,name) VALUES ('Pantheon','潘森')",
         [],
@@ -255,7 +255,7 @@ fn legacy_seed_all_heroes_keep_their_english_ids_and_migration_is_repeatable() {
         include_str!("../../../../data/seed/augment_grades.json"),
     )
     .unwrap();
-    migrate(&db).unwrap();
+    migrate(&mut db).unwrap();
     fixture().import(&mut db).unwrap();
     let numeric: i64 = db
         .query_row(

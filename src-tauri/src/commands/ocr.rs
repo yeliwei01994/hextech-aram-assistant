@@ -3,7 +3,7 @@ use crate::{
     ocr::{is_safe_name_match_for_overlay, match_augment_name, OcrScreenResult},
     AppState,
 };
-use std::time::Instant;
+use std::{sync::atomic::Ordering, time::Instant};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, WebviewWindow};
 
 #[tauri::command]
@@ -12,6 +12,9 @@ pub async fn recognize_current_screen(
     only_if_augment_choice: bool,
     app: AppHandle,
 ) -> Result<Option<OcrOverlayPayload>, String> {
+    if !only_if_augment_choice {
+        app.state::<AppState>().ocr_dismissed.store(false, Ordering::Relaxed);
+    }
     let result = tauri::async_runtime::spawn_blocking(move || {
         recognize_impl(&app, champion_id, only_if_augment_choice)
     })
@@ -146,6 +149,11 @@ fn make_advice_cards(screen: &OcrScreenResult, grades: &[AugmentGradeRow]) -> Ve
 
 #[tauri::command]
 pub fn show_ocr_overlay(payload: OcrOverlayPayload, app: AppHandle) -> Result<(), String> {
+    app.state::<AppState>().ocr_dismissed.store(false, Ordering::Relaxed);
+    render_ocr_overlay(payload, &app)
+}
+
+pub(crate) fn render_ocr_overlay(payload: OcrOverlayPayload, app: &AppHandle) -> Result<(), String> {
     let window = app
         .get_webview_window("ocr-overlay")
         .ok_or_else(|| "海克斯浮层窗口未初始化。".to_string())?;

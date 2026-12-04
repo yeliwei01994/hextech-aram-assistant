@@ -211,8 +211,12 @@ fn read_api_key() -> Result<String, String> {
 
 fn validate_endpoint(endpoint: &str) -> Result<Url, String> {
     let url = Url::parse(endpoint).map_err(|_| "AI 接口地址不是有效 URL".to_string())?;
-    let host = url.host_str().unwrap_or_default();
-    let loopback = matches!(host, "localhost" | "127.0.0.1" | "::1");
+    let loopback = match url.host() {
+        Some(url::Host::Domain(host)) => host == "localhost",
+        Some(url::Host::Ipv4(addr)) => addr.is_loopback(),
+        Some(url::Host::Ipv6(addr)) => addr.is_loopback(),
+        None => false,
+    };
     if !(url.scheme() == "https" || (url.scheme() == "http" && loopback)) {
         return Err("AI 接口必须使用 HTTPS；仅本机 localhost 可使用 HTTP".to_string());
     }
@@ -252,4 +256,19 @@ fn strip_code_fence(value: &str) -> &str {
     without_start
         .map(|text| text.strip_suffix("```").unwrap_or(text).trim())
         .unwrap_or(trimmed)
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::validate_endpoint;
+
+    #[test]
+    fn http_requires_a_loopback_host() {
+        for host in ["[::1]", "127.0.0.1", "localhost"] {
+            assert!(validate_endpoint(&format!("http://{host}:11434/v1")).is_ok());
+        }
+        for host in ["example.com", "192.0.2.1", "[2001:db8::1]"] {
+            assert!(validate_endpoint(&format!("http://{host}:11434/v1")).is_err());
+        }
+    }
 }

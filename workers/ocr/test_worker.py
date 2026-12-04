@@ -1,14 +1,37 @@
+import io
 import json
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
+import numpy as np
 from PIL import Image, ImageDraw
 
 import worker
 
 
 class ScreenDetectionTests(unittest.TestCase):
+    def test_probe_resets_hud_when_game_is_not_foreground(self):
+        hud = Mock(spec=worker.HudSelection)
+        with patch.object(worker, "active_game_client_rect", side_effect=worker.GameNotForegroundError):
+            result = worker.process_request({"action": "probe_augment_screen"}, {}, [None], {}, hud)
+        self.assertEqual(result, {"game_foreground": False, "augment_choice": False})
+        hud.reset.assert_called_once_with()
+
+    def test_probe_logs_and_raises_capture_failure(self):
+        rect = {"left": 0, "top": 0, "width": 1280, "height": 720}
+        error = RuntimeError("capture failed")
+        with (
+            patch.object(worker, "active_game_client_rect", return_value=rect),
+            patch.object(worker, "capture_rgb", side_effect=error),
+            patch("sys.stderr", new_callable=io.StringIO) as log,
+            self.assertRaises(RuntimeError) as raised,
+        ):
+            worker.process_request({"action": "probe_augment_screen"}, {}, [None], {})
+        self.assertIs(raised.exception, error)
+        self.assertIn(str(error), log.getvalue())
+
     def test_shop_requires_more_than_one_corner(self):
         frame = Image.new("RGB", (1200, 675), (22, 37, 49))
         draw = ImageDraw.Draw(frame)
@@ -76,6 +99,30 @@ class ScreenDetectionTests(unittest.TestCase):
             result = worker.process_request(request, layout, engine, cache)
         self.assertEqual([card["raw_text"] for card in result["cards"]], ["First", "Other", "First"])
         self.assertEqual(len(recognize.call_args.args[1]), 1)
+
+
+class OcrEngineTests(unittest.TestCase):
+    def test_recognize_cards_preserves_text_without_scores(self):
+        image = Image.new("RGB", (64, 16))
+        engine = Mock()
+        engine.preprocess_img.return_value = (image, {})
+        engine.detect_and_crop.return_value = ([image], None)
+        engine.cls_and_rotate.return_value = ([image], None)
+        engine.recognize_txt.return_value = SimpleNamespace(txts=("海克斯",), scores=None)
+        self.assertEqual(worker.recognize_cards(engine, [image]), [("海克斯", 0.0)])
+
+    def test_warmup_uses_public_call_without_model_loaders(self):
+        engine = Mock(spec=[])
+        holder = [None]
+        with patch.object(worker, "create_engine", return_value=engine):
+            result = worker.process_request({"action": "warmup"}, {}, holder, {})
+        self.assertEqual(result, {"ready": True})
+        self.assertIs(holder[0], engine)
+        engine.assert_called_once()
+        (image,) = engine.call_args.args
+        self.assertEqual(image.shape, (16, 16, 3))
+        self.assertEqual(image.dtype, np.uint8)
+        self.assertFalse(image.any())
 
 
 if __name__ == "__main__":
